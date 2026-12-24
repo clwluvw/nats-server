@@ -15508,6 +15508,96 @@ func TestJetStreamConsumerLastPerSubjectSkipListEndsInRemovedEntries(t *testing.
 	}
 }
 
+func TestJetStreamConsumerLastPerSubjectPullMaxBytes(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.*", "bar"}})
+	require_NoError(t, err)
+
+	const subjects = 3
+	for i := range subjects {
+		_, err = js.Publish(fmt.Sprintf("foo.%d", i), nil)
+		require_NoError(t, err)
+	}
+	// The stream continues past the last message on the skip list.
+	_, err = js.Publish("bar", nil)
+	require_NoError(t, err)
+
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+		Durable:       "C",
+		DeliverPolicy: nats.DeliverLastPerSubjectPolicy,
+		FilterSubject: "foo.*",
+		AckPolicy:     nats.AckExplicitPolicy,
+		MaxDeliver:    1,
+	})
+	require_NoError(t, err)
+
+	sub := natsSubSync(t, nc, nats.NewInbox())
+	next := func(maxBytes int) *nats.Msg {
+		t.Helper()
+		req, err := json.Marshal(JSApiConsumerGetNextRequest{Batch: 1, MaxBytes: maxBytes, Expires: 5 * time.Second})
+		require_NoError(t, err)
+		require_NoError(t, nc.PublishRequest(fmt.Sprintf(JSApiRequestNextT, "TEST", "C"), sub.Subject, req))
+		return natsNexMsg(t, sub, 2*time.Second)
+	}
+
+	for i := range subjects {
+		// The message doesn't fit in the first request, the second must still get it.
+		require_Equal(t, next(1).Header.Get("Status"), "409")
+		msg := next(0)
+		require_Equal(t, msg.Subject, fmt.Sprintf("foo.%d", i))
+		meta, err := msg.Metadata()
+		require_NoError(t, err)
+		require_Equal(t, meta.NumDelivered, 1)
+		require_Equal(t, meta.NumPending, uint64(subjects-i-1))
+	}
+}
+
+func TestJetStreamConsumerLastPerSubjectPendingAfterLeaderChange(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.*", "bar"}, Replicas: 3})
+	require_NoError(t, err)
+
+	// The stream continues past the last message on the skip list.
+	for _, subj := range []string{"foo.0", "foo.1", "bar", "bar"} {
+		_, err = js.Publish(subj, nil)
+		require_NoError(t, err)
+	}
+
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+		Durable:       "C",
+		DeliverPolicy: nats.DeliverLastPerSubjectPolicy,
+		FilterSubject: "foo.*",
+		AckPolicy:     nats.AckExplicitPolicy,
+		Replicas:      3,
+	})
+	require_NoError(t, err)
+
+	sub, err := js.PullSubscribe("foo.*", "C", nats.Bind("TEST", "C"))
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(2, nats.MaxWait(5*time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 2)
+
+	// Neither message is acked, so the new leader must have both as pending.
+	_, err = nc.Request(fmt.Sprintf(JSApiConsumerLeaderStepDownT, "TEST", "C"), nil, 5*time.Second)
+	require_NoError(t, err)
+	c.waitOnConsumerLeader(globalAccountName, "TEST", "C")
+
+	ci, err := js.ConsumerInfo("TEST", "C")
+	require_NoError(t, err)
+	require_Equal(t, ci.NumAckPending, 2)
+}
+
 func TestJetStreamConsumerNakPreservedAcrossUnrelatedSubjectPurge(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()

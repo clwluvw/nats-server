@@ -5190,22 +5190,16 @@ func (o *consumer) getNextMsg() (*jsPubMsg, uint64, error) {
 	}
 
 	for o.hasSkipListPending() {
+		// Only taken off the skip list once delivered, no request might be able to take it now.
 		seq := o.lss.seqs[0]
-		if len(o.lss.seqs) == 1 {
-			o.sseq = o.lss.resume
-			o.lss = nil
-			o.updateSkipped(o.sseq)
-		} else {
-			o.lss.seqs = o.lss.seqs[1:]
-			o.sseq = seq
-		}
+		o.sseq = seq + 1
 		pmsg := getJSPubMsgFromPool()
 		sm, err := o.mset.store.LoadMsg(seq, &pmsg.StoreMsg)
 		if sm == nil || err != nil {
 			pmsg.returnToPool()
 			pmsg = nil
+			o.removeFromSkipList(seq)
 		}
-		o.sseq++
 		if err == ErrStoreMsgNotFound || err == errDeletedMsg {
 			continue
 		}
@@ -6007,6 +6001,7 @@ func (o *consumer) deliverMsg(dsubj, ackReply string, pmsg *jsPubMsg, dc uint64,
 
 	// Update delivered first.
 	o.updateDelivered(dseq, seq, dc, ts)
+	o.removeFromSkipList(seq)
 
 	if ap == AckNone {
 		o.adflr = dseq
@@ -6523,6 +6518,22 @@ type lastSeqSkipList struct {
 // Lock should be held.
 func (o *consumer) hasSkipListPending() bool {
 	return o.lss != nil && len(o.lss.seqs) > 0
+}
+
+// Removes the sequence if it's next on the skip list. Once the list is empty we resume
+// after the last sequence the stream had when the list was made.
+// Lock should be held.
+func (o *consumer) removeFromSkipList(seq uint64) {
+	if !o.hasSkipListPending() || o.lss.seqs[0] != seq {
+		return
+	}
+	if len(o.lss.seqs) > 1 {
+		o.lss.seqs = o.lss.seqs[1:]
+		return
+	}
+	o.sseq = o.lss.resume + 1
+	o.lss = nil
+	o.updateSkipped(o.sseq)
 }
 
 // reconcileStateWithStream reconciles consumer state when the stream has reverted
