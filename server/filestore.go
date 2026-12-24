@@ -563,7 +563,11 @@ func newFileStoreWithCreatedAndMode(fcfg FileStoreConfig, cfg StreamConfig, crea
 			}
 		}
 		// Since we recovered here, make sure to kick ourselves to write out our stream state.
-		fs.dirty++
+		// But not if we lost messages that other replicas could still have. We'd otherwise not know
+		// about those anymore if we're restarted before we could catch up.
+		if !fs.logBacked || fs.ld == nil || len(fs.ld.Msgs) == 0 {
+			fs.dirty++
+		}
 		fs.mu.Unlock()
 	}
 
@@ -1492,6 +1496,22 @@ func (fs *fileStore) removeFromLostData(seq uint64) {
 			fs.ld = nil
 		}
 	}
+}
+
+// Returns the first and last sequence of the messages we lost, or zero if there are none.
+func (fs *fileStore) lostRange() (first, last uint64) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	if fs.ld == nil || len(fs.ld.Msgs) == 0 {
+		return 0, 0
+	}
+	return fs.ld.Msgs[0], fs.ld.Msgs[len(fs.ld.Msgs)-1]
+}
+
+func (fs *fileStore) clearLostData() {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	fs.ld = nil
 }
 
 func (fs *fileStore) rebuildState(ld *LostStreamData) {
@@ -11599,6 +11619,9 @@ func (fs *fileStore) reset() error {
 		fs.mu.Unlock()
 		return ErrStoreClosed
 	}
+
+	// Any existing state file will no longer be applicable.
+	os.Remove(filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile))
 
 	var purged, bytes uint64
 	cb := fs.scb

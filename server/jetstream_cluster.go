@@ -4331,6 +4331,90 @@ func prepareStreamRecovery(mset *stream, n RaftNode) error {
 	return mset.prepareForWALReplay(snap)
 }
 
+// If our store lost messages, for example because a block file is missing, the leader could still have them.
+// In that case, remove everything from the first of them onward, so that we catch up on all of it.
+// We can't become leader while waiting here, since we've not applied our own snapshot yet.
+func prepareLostMsgsRecovery(mset *stream, n RaftNode) error {
+	if n == nil || mset == nil {
+		return nil
+	}
+	fs, ok := mset.store.(*fileStore)
+	if !ok {
+		return nil
+	}
+	first, last := fs.lostRange()
+	if first == 0 {
+		return nil
+	}
+	var state StreamState
+	fs.FastState(&state)
+	// We already catch up on everything after our last sequence.
+	if first > state.LastSeq {
+		fs.clearLostData()
+		return nil
+	}
+
+	req, err := json.Marshal(&clusterStreamInfoRequest{State: true})
+	if err != nil {
+		return err
+	}
+	s, accName, name := mset.srv, mset.accName(), mset.name()
+	respCh := make(chan *clusterStreamInfoResponse, 16)
+	reply := syncReplySubject()
+	sub, err := s.sysSubscribe(reply, func(_ *subscription, _ *client, _ *Account, _, _ string, msg []byte) {
+		var resp clusterStreamInfoResponse
+		if err := json.Unmarshal(msg, &resp); err == nil && resp.Peer != _EMPTY_ && resp.State != nil {
+			select {
+			case respCh <- &resp:
+			default:
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	defer s.sysUnsubscribe(sub)
+
+	ask := time.NewTicker(500 * time.Millisecond)
+	defer ask.Stop()
+	// We can't wait forever, the replicas that still have the messages could be gone.
+	timeout := time.NewTimer(3 * maxElectionTimeout)
+	defer timeout.Stop()
+
+	mqch := mset.monitorQuitC()
+	without := make(map[string]struct{})
+	for {
+		select {
+		case <-ask.C:
+			s.sendInternalMsgLocked(fmt.Sprintf(clusterStreamInfoT, accName, name), reply, nil, req)
+		case resp := <-respCh:
+			isLeader := resp.Peer == n.GroupLeader()
+			// We'd need everything from this sequence onward from the leader.
+			seq := max(first, resp.State.FirstSeq)
+			if last < seq || resp.Lost >= seq {
+				// This replica doesn't have all of it either. Don't wait if that's the leader, or if none of them do.
+				without[resp.Peer] = struct{}{}
+				if isLeader || len(without) >= n.ClusterSize() {
+					return nil
+				}
+			} else if isLeader && resp.State.LastSeq >= state.LastSeq {
+				s.Warnf("Stream '%s > %s' lost messages, will catch up from sequence %d", accName, name, seq)
+				fs.clearLostData()
+				return mset.prepareForWALReplay(&StreamReplicatedState{LastSeq: seq - 1})
+			}
+		case <-timeout.C:
+			s.Warnf("Stream '%s > %s' lost messages, but could not catch up on those from a leader", accName, name)
+			return nil
+		case <-s.quitCh:
+			return ErrServerNotRunning
+		case <-n.QuitC():
+			return errCatchupStreamStopped
+		case <-mqch:
+			return errCatchupStreamStopped
+		}
+	}
+}
+
 // Monitor our stream node for this stream.
 func (js *jetStream) monitorStream(mset *stream, sa *streamAssignment, sendSnapshot bool) {
 	s, cc := js.server(), js.cluster
@@ -4414,6 +4498,10 @@ func (js *jetStream) monitorStream(mset *stream, sa *streamAssignment, sendSnaps
 	// an existing stream will skip this step, and instead bootstrap
 	// the WAL with a snapshot.
 	if !sendSnapshot {
+		if err := prepareLostMsgsRecovery(mset, n); err != nil {
+			s.Warnf("Error preparing recovery of lost messages for stream '%s > %s': %v", accName, sa.Config.Name, err)
+			return
+		}
 		if err := prepareStreamRecovery(mset, n); err != nil {
 			s.Warnf("Error preparing WAL replay recovery for stream '%s > %s': %v", accName, sa.Config.Name, err)
 			return
@@ -13834,6 +13922,7 @@ type clusterStreamInfoRequest struct {
 type clusterStreamInfoResponse struct {
 	Peer  string       `json:"peer"`
 	State *StreamState `json:"state,omitempty"`
+	Lost  uint64       `json:"lost,omitempty"` // Last sequence that was lost, instead of deleted.
 }
 
 // Given a stream state that represents a snapshot, calculate the sync request based on our current state.
@@ -14838,7 +14927,11 @@ func (mset *stream) processClusterStreamStateRequest(reply string) {
 		return
 	}
 	state := mset.state()
-	sysc.sendInternalMsg(reply, _EMPTY_, nil, &clusterStreamInfoResponse{Peer: node.ID(), State: &state})
+	resp := &clusterStreamInfoResponse{Peer: node.ID(), State: &state}
+	if fs, ok := mset.store.(*fileStore); ok {
+		_, resp.Lost = fs.lostRange()
+	}
+	sysc.sendInternalMsg(reply, _EMPTY_, nil, resp)
 }
 
 func (mset *stream) processClusterStreamInfoRequest(reply string) {

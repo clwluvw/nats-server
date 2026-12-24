@@ -20300,3 +20300,29 @@ func TestFileStoreLoadLastSeqKVCreateRejectsUnreadableBlock(t *testing.T) {
 	require_True(t, err != nil)
 	require_True(t, s.JetStreamEnabled())
 }
+
+func TestFileStoreLostMsgBlockKnownAfterRestart(t *testing.T) {
+	fcfg := FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 128}
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage, Replicas: 3}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	// Stores 3 messages per block.
+	for range 10 {
+		_, _, err = fs.StoreMsg("foo", nil, []byte("hello"), 0)
+		require_NoError(t, err)
+	}
+	require_NoError(t, fs.Stop())
+	require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, msgDir, "2.blk")))
+
+	// Other replicas could still have the messages, so must know about them until we've caught up.
+	for range 2 {
+		fs, err = newFileStore(fcfg, cfg)
+		require_NoError(t, err)
+		first, last := fs.lostRange()
+		require_NoError(t, fs.Stop())
+		require_Equal(t, first, 4)
+		require_Equal(t, last, 6)
+	}
+}

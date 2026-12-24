@@ -13626,3 +13626,99 @@ func TestJetStreamClusterConsumerAssignmentNormalizedOnApply(t *testing.T) {
 		return nil
 	})
 }
+
+func TestJetStreamClusterStreamRecoverLostMsgBlock(t *testing.T) {
+	for _, replicas := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("Replicas=%d", replicas), func(t *testing.T) {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+
+			nc, js := jsClientConnect(t, c.randomServer())
+			defer nc.Close()
+
+			// The max bytes make for small blocks, so each has 3 messages.
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:     "TEST",
+				Subjects: []string{"foo"},
+				MaxBytes: 100_000,
+				Replicas: 3,
+			})
+			require_NoError(t, err)
+			for range 10 {
+				_, err = js.Publish("foo", make([]byte, 8000))
+				require_NoError(t, err)
+			}
+			checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+				return checkState(t, c, globalAccountName, "TEST")
+			})
+
+			var blks []string
+			for _, s := range c.servers {
+				mset, err := s.globalAccount().lookupStream("TEST")
+				require_NoError(t, err)
+				blks = append(blks, filepath.Join(mset.store.(*fileStore).fcfg.StoreDir, msgDir, "1.blk"))
+			}
+			c.stopAll()
+			for _, blk := range blks[:replicas] {
+				require_NoError(t, os.Remove(blk))
+			}
+			c.restartAll()
+			c.waitOnStreamLeader(globalAccountName, "TEST")
+
+			// Recovers all messages, unless none of the replicas still have them.
+			expected := uint64(10)
+			if replicas == 3 {
+				expected = 7
+			}
+			checkFor(t, 20*time.Second, 100*time.Millisecond, func() error {
+				state, err := checkStateAndErr(t, c, globalAccountName, "TEST")
+				if err != nil {
+					return err
+				}
+				if state.Msgs != expected {
+					return fmt.Errorf("expected %d messages, got %d", expected, state.Msgs)
+				}
+				return nil
+			})
+		})
+	}
+}
+
+func TestJetStreamClusterStreamKeepMsgsLostByLeader(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	for range 10 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+		return checkState(t, c, globalAccountName, "TEST")
+	})
+
+	loseMsg := func(s *Server, seq uint64) *stream {
+		mset, err := s.globalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		fs := mset.store.(*fileStore)
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+		fs.ld = &LostStreamData{Msgs: []uint64{seq}}
+		return mset
+	}
+
+	// The leader lost a message that we'd need to remove, to be able to catch up on what we lost.
+	loseMsg(c.streamLeader(globalAccountName, "TEST"), 8)
+	mset := loseMsg(c.randomNonStreamLeader(globalAccountName, "TEST"), 5)
+	require_NoError(t, prepareLostMsgsRecovery(mset, mset.raftNode()))
+	require_Equal(t, mset.lastSeq(), 10)
+
+	// If it lost a message before that, we can still catch up.
+	loseMsg(c.streamLeader(globalAccountName, "TEST"), 2)
+	require_NoError(t, prepareLostMsgsRecovery(mset, mset.raftNode()))
+	require_Equal(t, mset.lastSeq(), 4)
+}
